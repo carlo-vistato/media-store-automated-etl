@@ -1,41 +1,40 @@
-import os
 from pathlib import Path
-from dotenv import load_dotenv
-from sqlalchemy import create_engine, text
-
-# 1. Carica le variabili dal file .env
-load_dotenv()
-
-# 2. Crea l'engine
-engine = create_engine(
-    f"postgresql+psycopg2://{os.getenv('DB_USER')}:{os.getenv('DB_PASSWORD')}@"
-    f"{os.getenv('DB_HOST')}:{os.getenv('DB_PORT')}/{os.getenv('DB_NAME')}"
-)
+from sqlalchemy import text
+from sqlalchemy.dialects.postgresql import insert
+from src.extract import engine
 
 
-def load_to_dwh(star_schema: dict, constraints_sql_path: str):
-    """Carica lo Star Schema nello schema 'dwh' su PostgreSQL e applica i vincoli."""
-    print("--- [3/3] Caricamento Data Warehouse su PostgreSQL in corso... ---")
+def inserisci_nuovi(tabella, conn, colonne, righe):
+    """Inserisce solo i record nuovi ignorando le Primary Key già presenti."""
+    dati = [dict(zip(colonne, r)) for r in righe]
+    conn.execute(insert(tabella.table).values(dati).on_conflict_do_nothing())
+
+
+def carica_nel_dwh(star_schema: dict, percorso_sql_vincoli: str):
+    """Carica lo Star Schema nel dwh."""
+    print(" [3/3] Caricamento Data Warehouse su PostgreSQL in corso...")
+
+    if not star_schema:
+        print(" Nessun nuovo dato da caricare.")
+        return
 
     with engine.begin() as conn:
-        # 1. Azzera e ricrea lo schema 'dwh' (garantisce idempotenza)
-        conn.execute(text("DROP SCHEMA IF EXISTS dwh CASCADE; CREATE SCHEMA dwh;"))
+        dwh_esiste = conn.execute(text("SELECT to_regclass('dwh.fact_invoice_line')")).scalar()
 
-        # 2. Scrive le 4 tabelle su PostgreSQL
+        # 1. Se è il primo avvio, crea prima schema, tabelle e vincoli (PK/FK)
+        if not dwh_esiste:
+            sql_script = Path(percorso_sql_vincoli).read_text(encoding="utf-8")
+            conn.execute(text(sql_script))
+            print("  -> Schema 'dwh', tabelle e vincoli (PK/FK) creati.")
+
+        # 2. Carica tutte le tabelle rispettando l'ordine (prima dimensioni, poi fact)
         for table_name, df in star_schema.items():
-            # Salvataggio su PostgreSQL
             df.to_sql(
                 name=table_name,
                 con=conn,
                 schema="dwh",
+                if_exists="append",
                 index=False,
-                method="multi",
-                chunksize=1000,
+                method=inserisci_nuovi,
             )
-            print(f"  -> Caricata tabella 'dwh.{table_name}': {len(df)} righe")
-
-        # 3. Esegue lo script SQL per creare PK, FK e Indici
-        sql_script = Path(constraints_sql_path).read_text(encoding="utf-8")
-        conn.execute(text(sql_script))
-
-    print("Vincoli relazionali (PK/FK) e indici applicati con successo.")
+            print(f"  -> Caricata 'dwh.{table_name}' ({len(df)} righe)")
